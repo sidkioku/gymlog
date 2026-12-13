@@ -2,12 +2,33 @@ import {
   createMachine,
   createWorkoutSession,
   createWorkoutSet,
+  generateId,
   getCompletedSets,
   getDefaultMachines,
+  normalizeDateISO,
   prepareSessionForMachine,
 } from './models.js';
+import {
+  createActivePlanRun,
+  createPlanRun,
+  createPlanRunFromActive,
+  createTrainingDay,
+  createTrainingPlan,
+  getRunCompletedMachineIds,
+  instantiatePlanFromTemplate,
+  normalizeActivePlanRun,
+  recomputePlanRun,
+} from './plans.js';
+import { computeGamificationState } from './gamification.js';
 import { convertWeight, roundConvertedWeight } from './weight.js';
 import { importMachinesFromCSV, importWorkoutsFromCSV } from './csv.js';
+
+export const VISIT_INACTIVITY_TIMEOUT_MS = 3 * 60 * 60 * 1000;
+
+function clampWeeklyGoal(val) {
+  const n = Math.round(Number(val) || 3);
+  return Math.max(1, Math.min(7, n));
+}
 
 export class GymLogStore {
   constructor(storageEngine = null) {
@@ -17,6 +38,12 @@ export class GymLogStore {
     // Persisted domain state
     this.machines = [];
     this.sessions = [];
+    this.plans = [];
+    this.activePlanId = null;
+    this.activePlanRun = null;
+    this.planRuns = [];
+    this.activeFreeVisit = null;
+
     this.activeSession = null;
     this.activeMachineId = null;
     this.isWorkoutOpen = false;
@@ -31,13 +58,17 @@ export class GymLogStore {
       hideInstallBanner: false,
       lastFileBackupAt: null,
       workoutFocusMode: true,
+      weeklyGoal: 3,
     };
 
     // Ephemeral UI state
     this.ui = {
-      activeTab: 'home', // 'home' | 'machines' | 'history' | 'settings'
+      activeTab: 'home', // 'home' | 'plans' | 'machines' | 'history' | 'settings'
       selectedMachineDetailId: null,
       selectedSessionDetailId: null,
+      activePlanRunOpen: false,
+      selectedPlanId: null,
+      expandedPlanRunIds: new Set(),
       selectedMuscleFilter: 'Alle',
       searchQuery: '',
       onlyFavoritesFilter: false,
@@ -63,10 +94,15 @@ export class GymLogStore {
 
   toPersistedSnapshot() {
     return {
-      version: 2,
+      version: 3,
       updatedAt: new Date().toISOString(),
       machines: this.machines,
       sessions: this.sessions,
+      plans: this.plans,
+      activePlanId: this.activePlanId,
+      activePlanRun: this.activePlanRun,
+      planRuns: this.planRuns,
+      activeFreeVisit: this.activeFreeVisit,
       activeSession: this.activeSession,
       activeMachineId: this.activeMachineId,
       isWorkoutOpen: this.isWorkoutOpen,
@@ -86,12 +122,38 @@ export class GymLogStore {
         .map((s) => createWorkoutSession(s))
         .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
     }
+    this.plans = Array.isArray(snap.plans) ? snap.plans.map((p) => createTrainingPlan(p)) : [];
+    if (snap.activePlanId && this.plans.some((p) => p.id === snap.activePlanId)) {
+      this.activePlanId = String(snap.activePlanId);
+    } else {
+      this.activePlanId = this.plans[0]?.id || null;
+    }
+    this.activePlanRun = normalizeActivePlanRun(snap.activePlanRun);
+    this.planRuns = Array.isArray(snap.planRuns)
+      ? snap.planRuns
+          .map((pr) => createPlanRun(pr))
+          .sort((a, b) => new Date(b.completedAt).getTime() - new Date(a.completedAt).getTime())
+      : [];
+
+    if (!this.activePlanRun && snap.activeFreeVisit && snap.activeFreeVisit.id) {
+      this.activeFreeVisit = {
+        id: String(snap.activeFreeVisit.id),
+        startedAt: normalizeDateISO(snap.activeFreeVisit.startedAt || new Date().toISOString()),
+        lastActivityAt: normalizeDateISO(
+          snap.activeFreeVisit.lastActivityAt || snap.activeFreeVisit.startedAt || new Date().toISOString()
+        ),
+      };
+    } else {
+      this.activeFreeVisit = null;
+    }
+
     if (snap.settings && typeof snap.settings === 'object') {
       this.settings = {
         ...this.settings,
         ...snap.settings,
         preferredUnit: snap.settings.preferredUnit === 'lbs' ? 'lbs' : 'kg',
         defaultRestDuration: Number(snap.settings.defaultRestDuration) || 90,
+        weeklyGoal: clampWeeklyGoal(snap.settings.weeklyGoal),
       };
     }
     if (snap.activeSession) {
@@ -110,6 +172,8 @@ export class GymLogStore {
     } else {
       this.restEndTime = null;
     }
+
+    this.reconcileActiveFreeVisit(Date.now(), false);
     return true;
   }
 
@@ -133,6 +197,30 @@ export class GymLogStore {
   get activeMachine() {
     if (!this.activeMachineId) return null;
     return this.machines.find((m) => m.id === this.activeMachineId) || null;
+  }
+
+  get activePlan() {
+    if (!this.activePlanId) return null;
+    return this.plans.find((p) => p.id === this.activePlanId) || null;
+  }
+
+  get selectedPlan() {
+    if (this.ui.selectedPlanId) {
+      const found = this.plans.find((p) => p.id === this.ui.selectedPlanId);
+      if (found) return found;
+    }
+    return this.activePlan || this.plans[0] || null;
+  }
+
+  getGamificationState(now = new Date()) {
+    return computeGamificationState(this.sessions, {
+      planRuns: this.planRuns,
+      weeklyGoal: this.settings.weeklyGoal,
+      activeSession: this.activeSession,
+      activePlanRun: this.activePlanRun,
+      activeFreeVisit: this.activeFreeVisit,
+      now,
+    });
   }
 
   get filteredMachines() {
@@ -240,7 +328,18 @@ export class GymLogStore {
   }
 
   updateSettings(partial) {
-    this.settings = { ...this.settings, ...partial };
+    const next = { ...this.settings, ...partial };
+    next.weeklyGoal = clampWeeklyGoal(next.weeklyGoal);
+    this.settings = next;
+    this.persist();
+    this.notify('settings');
+  }
+
+  setWeeklyGoal(goal) {
+    this.settings = {
+      ...this.settings,
+      weeklyGoal: clampWeeklyGoal(goal),
+    };
     this.persist();
     this.notify('settings');
   }
@@ -274,6 +373,24 @@ export class GymLogStore {
     this.machines = this.machines.filter((m) => m.id !== id);
     if (this.ui.selectedMachineDetailId === id) {
       this.ui.selectedMachineDetailId = null;
+    }
+    this.plans = this.plans.map((p) => ({
+      ...p,
+      days: p.days.map((d) => ({
+        ...d,
+        machineIds: d.machineIds.filter((mId) => mId !== id),
+      })),
+    }));
+    if (this.activePlanRun) {
+      const doneIds = new Set(getRunCompletedMachineIds(this.activePlanRun, this.sessions));
+      if (!doneIds.has(id)) {
+        this.activePlanRun = {
+          ...this.activePlanRun,
+          plannedMachineIds: this.activePlanRun.plannedMachineIds.filter((mId) => mId !== id),
+          skippedMachineIds: this.activePlanRun.skippedMachineIds.filter((mId) => mId !== id),
+          extraMachineIds: this.activePlanRun.extraMachineIds.filter((mId) => mId !== id),
+        };
+      }
     }
     this.persist();
     this.notify('machines');
@@ -315,6 +432,372 @@ export class GymLogStore {
     this.notify('overload');
   }
 
+  // --- Training Plan & Day CRUD ---
+  addPlan(rawPlan = {}) {
+    const plan = createTrainingPlan(rawPlan);
+    this.plans.push(plan);
+    if (!this.activePlanId) {
+      this.activePlanId = plan.id;
+    }
+    this.ui.selectedPlanId = plan.id;
+    this.persist();
+    this.notify('plans');
+    return plan;
+  }
+
+  createPlanFromTemplate(templateId) {
+    const plan = instantiatePlanFromTemplate(templateId, this.machines);
+    if (!plan) return null;
+    this.plans.push(plan);
+    if (!this.activePlanId) {
+      this.activePlanId = plan.id;
+    }
+    this.ui.selectedPlanId = plan.id;
+    this.persist();
+    this.notify('plans');
+    return plan;
+  }
+
+  updatePlan(planId, updates = {}) {
+    const idx = this.plans.findIndex((p) => p.id === planId);
+    if (idx === -1) return null;
+    const nowIso = new Date().toISOString();
+    this.plans[idx] = createTrainingPlan({
+      ...this.plans[idx],
+      ...updates,
+      id: planId,
+      updatedAt: nowIso,
+    });
+    this.persist();
+    this.notify('plans');
+    return this.plans[idx];
+  }
+
+  deletePlan(planId) {
+    this.plans = this.plans.filter((p) => p.id !== planId);
+    if (this.activePlanId === planId) {
+      this.activePlanId = this.plans[0]?.id || null;
+    }
+    if (this.ui.selectedPlanId === planId) {
+      this.ui.selectedPlanId = this.activePlanId;
+    }
+    this.persist();
+    this.notify('plans');
+  }
+
+  setActivePlan(planId) {
+    if (!this.plans.some((p) => p.id === planId)) return;
+    this.activePlanId = planId;
+    this.ui.selectedPlanId = planId;
+    this.persist();
+    this.notify('plans');
+  }
+
+  savePlanDay(planId, dayRaw = {}) {
+    const pIdx = this.plans.findIndex((p) => p.id === planId);
+    if (pIdx === -1) return null;
+    const plan = this.plans[pIdx];
+    const existingIdx = dayRaw.id ? plan.days.findIndex((d) => d.id === dayRaw.id) : -1;
+    let savedDay;
+    let nextDays;
+    if (existingIdx >= 0) {
+      savedDay = createTrainingDay({ ...plan.days[existingIdx], ...dayRaw, id: dayRaw.id }, existingIdx);
+      nextDays = plan.days.map((d, i) => (i === existingIdx ? savedDay : d));
+    } else {
+      savedDay = createTrainingDay(dayRaw, plan.days.length);
+      nextDays = [...plan.days, savedDay];
+    }
+    this.plans[pIdx] = {
+      ...plan,
+      days: nextDays,
+      updatedAt: new Date().toISOString(),
+    };
+    this.persist();
+    this.notify('plans');
+    return savedDay;
+  }
+
+  deletePlanDay(planId, dayId) {
+    const pIdx = this.plans.findIndex((p) => p.id === planId);
+    if (pIdx === -1) return;
+    const plan = this.plans[pIdx];
+    this.plans[pIdx] = {
+      ...plan,
+      days: plan.days.filter((d) => d.id !== dayId),
+      lastCompletedDayId: plan.lastCompletedDayId === dayId ? null : plan.lastCompletedDayId,
+      updatedAt: new Date().toISOString(),
+    };
+    this.persist();
+    this.notify('plans');
+  }
+
+  movePlanDay(planId, dayId, direction) {
+    const pIdx = this.plans.findIndex((p) => p.id === planId);
+    if (pIdx === -1) return;
+    const plan = this.plans[pIdx];
+    const idx = plan.days.findIndex((d) => d.id === dayId);
+    const targetIdx = idx + (direction < 0 ? -1 : 1);
+    if (idx < 0 || targetIdx < 0 || targetIdx >= plan.days.length) return;
+    const nextDays = [...plan.days];
+    const [item] = nextDays.splice(idx, 1);
+    nextDays.splice(targetIdx, 0, item);
+    this.plans[pIdx] = {
+      ...plan,
+      days: nextDays,
+      updatedAt: new Date().toISOString(),
+    };
+    this.persist();
+    this.notify('plans');
+  }
+
+  // --- PlanRun & FreeVisit Lifecycle ---
+  _discardActiveSession() {
+    this.activeSession = null;
+    this.activeMachineId = null;
+    this.isWorkoutOpen = false;
+    this.stopRestTimer(false);
+  }
+
+  _finalizeActiveSession() {
+    if (!this.activeSession) return null;
+    const completedSets = getCompletedSets(this.activeSession);
+    if (!completedSets.length) return null;
+
+    const nowIso = new Date().toISOString();
+    const finalizedSession = createWorkoutSession({
+      ...this.activeSession,
+      date: nowIso,
+    });
+
+    this.sessions = [finalizedSession, ...this.sessions];
+
+    const mIdx = this.machines.findIndex((m) => m.id === finalizedSession.machineId);
+    if (mIdx >= 0) {
+      const highestWeight = Math.max(...completedSets.map((s) => s.weight));
+      const updatedMachine = {
+        ...this.machines[mIdx],
+        lastUsedDate: nowIso,
+      };
+      if (highestWeight > 0) {
+        updatedMachine.targetWeight = highestWeight;
+      }
+      if (finalizedSession.seatHeightUsed) {
+        updatedMachine.seatHeight = finalizedSession.seatHeightUsed;
+      }
+      if (finalizedSession.pinPositionUsed) {
+        updatedMachine.pinPosition = finalizedSession.pinPositionUsed;
+      }
+      this.machines[mIdx] = updatedMachine;
+    }
+
+    if (this.activePlanRun && finalizedSession.planRunId === this.activePlanRun.id) {
+      const nextSessionIds = this.activePlanRun.sessionIds.includes(finalizedSession.id)
+        ? this.activePlanRun.sessionIds
+        : [...this.activePlanRun.sessionIds, finalizedSession.id];
+      this.activePlanRun = {
+        ...this.activePlanRun,
+        sessionIds: nextSessionIds,
+        skippedMachineIds: this.activePlanRun.skippedMachineIds.filter(
+          (mId) => mId !== finalizedSession.machineId
+        ),
+      };
+    } else if (this.activeFreeVisit && finalizedSession.visitId === this.activeFreeVisit.id) {
+      this.activeFreeVisit = {
+        ...this.activeFreeVisit,
+        lastActivityAt: nowIso,
+      };
+    }
+
+    this._discardActiveSession();
+    return finalizedSession;
+  }
+
+  startPlanDay(planId, dayId) {
+    const plan = this.plans.find((p) => p.id === planId);
+    const day = plan?.days.find((d) => d.id === dayId);
+    if (!plan || !day) return null;
+
+    if (this.activeSession) {
+      if (getCompletedSets(this.activeSession).length > 0) {
+        this._finalizeActiveSession();
+      } else {
+        this._discardActiveSession();
+      }
+    }
+
+    // Close/clear any active free visit cleanly before starting the plan run
+    this.activeFreeVisit = null;
+    this.activePlanRun = createActivePlanRun(plan, day);
+    this.ui.activePlanRunOpen = true;
+    this.ui.selectedMachineDetailId = null;
+    this.persist();
+    this.notify('plan-run');
+    return this.activePlanRun;
+  }
+
+  openActivePlanRun() {
+    if (!this.activePlanRun) return;
+    this.ui.activePlanRunOpen = true;
+    this.ui.selectedMachineDetailId = null;
+    this.notify('plan-run');
+  }
+
+  minimizeActivePlanRun() {
+    if (!this.ui.activePlanRunOpen) return;
+    this.ui.activePlanRunOpen = false;
+    this.notify('plan-run');
+  }
+
+  updateActivePlanRunNotes(notes) {
+    if (!this.activePlanRun) return;
+    this.activePlanRun = {
+      ...this.activePlanRun,
+      notes: String(notes ?? ''),
+    };
+    this.persist();
+  }
+
+  skipMachineInActiveRun(machineId) {
+    if (!this.activePlanRun || !machineId) return;
+    if (!this.activePlanRun.skippedMachineIds.includes(machineId)) {
+      this.activePlanRun = {
+        ...this.activePlanRun,
+        skippedMachineIds: [...this.activePlanRun.skippedMachineIds, machineId],
+      };
+      this.persist();
+      this.notify('plan-run');
+    }
+  }
+
+  unskipMachineInActiveRun(machineId) {
+    if (!this.activePlanRun || !machineId) return;
+    this.activePlanRun = {
+      ...this.activePlanRun,
+      skippedMachineIds: this.activePlanRun.skippedMachineIds.filter((id) => id !== machineId),
+    };
+    this.persist();
+    this.notify('plan-run');
+  }
+
+  addExtraMachineToActiveRun(machineId) {
+    if (!this.activePlanRun || !machineId) return;
+    if (!this.machines.some((m) => m.id === machineId)) return;
+    if (
+      this.activePlanRun.plannedMachineIds.includes(machineId) ||
+      this.activePlanRun.extraMachineIds.includes(machineId)
+    ) {
+      return;
+    }
+    this.activePlanRun = {
+      ...this.activePlanRun,
+      extraMachineIds: [...this.activePlanRun.extraMachineIds, machineId],
+      skippedMachineIds: this.activePlanRun.skippedMachineIds.filter((id) => id !== machineId),
+    };
+    this.persist();
+    this.notify('plan-run');
+  }
+
+  finishActivePlanRun(notes = null) {
+    if (!this.activePlanRun) return null;
+    if (this.activeSession) {
+      if (getCompletedSets(this.activeSession).length > 0) {
+        this._finalizeActiveSession();
+      } else {
+        this._discardActiveSession();
+      }
+    }
+
+    const runId = this.activePlanRun.id;
+    const runSessions = this.sessions.filter(
+      (s) =>
+        (this.activePlanRun.sessionIds.includes(s.id) || s.planRunId === runId) &&
+        getCompletedSets(s).length > 0
+    );
+    if (!runSessions.length) return null;
+
+    const finalNotes = notes !== null ? notes : this.activePlanRun.notes;
+    const planRun = createPlanRunFromActive(this.activePlanRun, this.sessions, finalNotes);
+    this.planRuns = [planRun, ...this.planRuns];
+
+    const pIdx = this.plans.findIndex((p) => p.id === this.activePlanRun.planId);
+    if (pIdx >= 0) {
+      this.plans[pIdx] = {
+        ...this.plans[pIdx],
+        lastCompletedDayId: this.activePlanRun.dayId,
+        lastCompletedAt: planRun.completedAt,
+        updatedAt: planRun.completedAt,
+      };
+    }
+
+    this.activePlanRun = null;
+    this.ui.activePlanRunOpen = false;
+    this.persist();
+    this.notify('plan-run-finished');
+    return { planRun, sessions: runSessions };
+  }
+
+  cancelActivePlanRun() {
+    if (!this.activePlanRun) return;
+    if (this.activeSession && this.activeSession.planRunId === this.activePlanRun.id) {
+      this._discardActiveSession();
+    }
+    this.activePlanRun = null;
+    this.ui.activePlanRunOpen = false;
+    this.persist();
+    this.notify('plan-run');
+  }
+
+  reconcileActiveFreeVisit(nowMs = Date.now(), shouldNotify = true) {
+    if (this.activeFreeVisit && !this.activeSession) {
+      const lastMs = new Date(
+        this.activeFreeVisit.lastActivityAt || this.activeFreeVisit.startedAt
+      ).getTime();
+      if (Number.isFinite(lastMs) && nowMs - lastMs > VISIT_INACTIVITY_TIMEOUT_MS) {
+        this.activeFreeVisit = null;
+        this.persist();
+        if (shouldNotify) this.notify('visit-expired');
+        return true;
+      }
+    }
+    return false;
+  }
+
+  ensureActiveFreeVisit(nowMs = Date.now()) {
+    this.reconcileActiveFreeVisit(nowMs, false);
+    if (!this.activeFreeVisit && !this.activePlanRun) {
+      const nowIso = new Date(nowMs).toISOString();
+      this.activeFreeVisit = {
+        id: generateId(),
+        startedAt: nowIso,
+        lastActivityAt: nowIso,
+      };
+    }
+    return this.activeFreeVisit;
+  }
+
+  finishActiveFreeVisit() {
+    if (!this.activeFreeVisit) return null;
+    if (this.activeSession) {
+      if (getCompletedSets(this.activeSession).length > 0) {
+        this._finalizeActiveSession();
+      } else {
+        this._discardActiveSession();
+      }
+    }
+    const visitId = this.activeFreeVisit.id;
+    const visitSessions = this.sessions.filter(
+      (s) => s.visitId === visitId && getCompletedSets(s).length > 0
+    );
+    const finishedVisit = {
+      ...this.activeFreeVisit,
+      endedAt: new Date().toISOString(),
+    };
+    this.activeFreeVisit = null;
+    this.persist();
+    this.notify('visit-finished');
+    return { visit: finishedVisit, sessions: visitSessions };
+  }
+
   // --- Active Workout Lifecycle ---
   startWorkout(machineId) {
     const machine = this.machines.find((m) => m.id === machineId);
@@ -327,8 +810,37 @@ export class GymLogStore {
       return this.activeSession;
     }
 
+    let ctx = {};
+    if (this.activePlanRun) {
+      const inPlanned = this.activePlanRun.plannedMachineIds.includes(machine.id);
+      const inExtra = this.activePlanRun.extraMachineIds.includes(machine.id);
+      this.activePlanRun = {
+        ...this.activePlanRun,
+        extraMachineIds:
+          !inPlanned && !inExtra
+            ? [...this.activePlanRun.extraMachineIds, machine.id]
+            : this.activePlanRun.extraMachineIds,
+        skippedMachineIds: this.activePlanRun.skippedMachineIds.filter((id) => id !== machine.id),
+      };
+      ctx = {
+        planRunId: this.activePlanRun.id,
+        planId: this.activePlanRun.planId,
+        planDayId: this.activePlanRun.dayId,
+        planDayName: this.activePlanRun.dayName,
+      };
+    } else {
+      const visit = this.ensureActiveFreeVisit();
+      if (visit) {
+        this.activeFreeVisit = {
+          ...visit,
+          lastActivityAt: new Date().toISOString(),
+        };
+        ctx = { visitId: visit.id };
+      }
+    }
+
     this.activeMachineId = machine.id;
-    this.activeSession = prepareSessionForMachine(machine);
+    this.activeSession = prepareSessionForMachine(machine, ctx);
     this.isWorkoutOpen = true;
     this.stopRestTimer(false);
     this.persist();
@@ -350,10 +862,13 @@ export class GymLogStore {
   }
 
   cancelActiveWorkout() {
-    this.activeSession = null;
-    this.activeMachineId = null;
-    this.isWorkoutOpen = false;
-    this.stopRestTimer(false);
+    this._discardActiveSession();
+    if (
+      this.activeFreeVisit &&
+      !this.sessions.some((s) => s.visitId === this.activeFreeVisit.id)
+    ) {
+      this.activeFreeVisit = null;
+    }
     this.persist();
     this.notify('workout');
   }
@@ -364,13 +879,14 @@ export class GymLogStore {
     }
     const targetSet = this.activeSession.sets[setIndex];
     const nextCompleted = forceValue !== null ? Boolean(forceValue) : !targetSet.isCompleted;
+    const nowIso = new Date().toISOString();
 
     const updatedSets = this.activeSession.sets.map((s, idx) =>
       idx === setIndex
         ? {
             ...s,
             isCompleted: nextCompleted,
-            completedAt: nextCompleted ? new Date().toISOString() : null,
+            completedAt: nextCompleted ? nowIso : null,
           }
         : s
     );
@@ -379,6 +895,13 @@ export class GymLogStore {
       ...this.activeSession,
       sets: updatedSets,
     };
+
+    if (this.activeFreeVisit) {
+      this.activeFreeVisit = {
+        ...this.activeFreeVisit,
+        lastActivityAt: nowIso,
+      };
+    }
 
     if (nextCompleted) {
       this.startRestTimer(this.settings.defaultRestDuration, false);
@@ -469,41 +992,8 @@ export class GymLogStore {
   }
 
   finishActiveWorkout() {
-    if (!this.activeSession) return null;
-    const completedSets = getCompletedSets(this.activeSession);
-    if (!completedSets.length) return null;
-
-    const nowIso = new Date().toISOString();
-    const finalizedSession = createWorkoutSession({
-      ...this.activeSession,
-      date: nowIso,
-    });
-
-    this.sessions = [finalizedSession, ...this.sessions];
-
-    const mIdx = this.machines.findIndex((m) => m.id === finalizedSession.machineId);
-    if (mIdx >= 0) {
-      const highestWeight = Math.max(...completedSets.map((s) => s.weight));
-      const updatedMachine = {
-        ...this.machines[mIdx],
-        lastUsedDate: nowIso,
-      };
-      if (highestWeight > 0) {
-        updatedMachine.targetWeight = highestWeight;
-      }
-      if (finalizedSession.seatHeightUsed) {
-        updatedMachine.seatHeight = finalizedSession.seatHeightUsed;
-      }
-      if (finalizedSession.pinPositionUsed) {
-        updatedMachine.pinPosition = finalizedSession.pinPositionUsed;
-      }
-      this.machines[mIdx] = updatedMachine;
-    }
-
-    this.activeSession = null;
-    this.activeMachineId = null;
-    this.isWorkoutOpen = false;
-    this.stopRestTimer(false);
+    const finalizedSession = this._finalizeActiveSession();
+    if (!finalizedSession) return null;
     this.persist();
     this.notify('workout-finished');
     return finalizedSession;
@@ -543,11 +1033,32 @@ export class GymLogStore {
   }
 
   // --- History Management (Edit / Delete / Manual Log) ---
+  _reconcilePlanRunsAfterSessionChange() {
+    this.planRuns = this.planRuns
+      .map((pr) => recomputePlanRun(pr, this.sessions))
+      .filter(Boolean);
+    if (this.activePlanRun) {
+      const validIds = new Set(this.sessions.map((s) => s.id));
+      this.activePlanRun = {
+        ...this.activePlanRun,
+        sessionIds: this.activePlanRun.sessionIds.filter((id) => validIds.has(id)),
+      };
+    }
+    if (
+      this.activeFreeVisit &&
+      !this.activeSession &&
+      !this.sessions.some((s) => s.visitId === this.activeFreeVisit.id)
+    ) {
+      this.activeFreeVisit = null;
+    }
+  }
+
   deleteSession(sessionId) {
     this.sessions = this.sessions.filter((s) => s.id !== sessionId);
     if (this.ui.selectedSessionDetailId === sessionId) {
       this.ui.selectedSessionDetailId = null;
     }
+    this._reconcilePlanRunsAfterSessionChange();
     this.persist();
     this.notify('history');
   }
@@ -561,6 +1072,7 @@ export class GymLogStore {
       id: sessionId,
     });
     this.sessions.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+    this._reconcilePlanRunsAfterSessionChange();
     this.persist();
     this.notify('history');
     return this.sessions[idx];
@@ -568,6 +1080,13 @@ export class GymLogStore {
 
   clearAllSessions() {
     this.sessions = [];
+    this.planRuns = [];
+    if (this.activePlanRun) {
+      this.activePlanRun = { ...this.activePlanRun, sessionIds: [] };
+    }
+    if (!this.activeSession) {
+      this.activeFreeVisit = null;
+    }
     this.ui.selectedSessionDetailId = null;
     this.persist();
     this.notify('history');
@@ -638,7 +1157,16 @@ export class GymLogStore {
   }
 
   restoreBackup(
-    { machines = [], sessions = [], settings = null, isPartialMachinesOnly = false },
+    {
+      machines = [],
+      sessions = [],
+      settings = null,
+      plans = [],
+      planRuns = [],
+      activePlanId = null,
+      isPartialMachinesOnly = false,
+      isPartialSessionsOnly = false,
+    },
     mode = 'merge'
   ) {
     if (mode === 'replace') {
@@ -664,15 +1192,33 @@ export class GymLogStore {
           })
           .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
       }
+      if (!isPartialMachinesOnly && !isPartialSessionsOnly) {
+        this.plans = (plans || []).map((p) => createTrainingPlan(p));
+        this.planRuns = (planRuns || [])
+          .map((pr) => createPlanRun(pr))
+          .sort((a, b) => new Date(b.completedAt).getTime() - new Date(a.completedAt).getTime());
+        this.activePlanId =
+          activePlanId && this.plans.some((p) => p.id === activePlanId)
+            ? activePlanId
+            : this.plans[0]?.id || null;
+      }
       if (settings) {
-        this.settings = { ...this.settings, ...settings };
+        this.settings = {
+          ...this.settings,
+          ...settings,
+          weeklyGoal: clampWeeklyGoal(settings.weeklyGoal ?? this.settings.weeklyGoal),
+        };
       }
       this.persist();
       this.notify('restore');
-      return { machinesCount: machines.length, sessionsCount: sessions.length };
+      return {
+        machinesCount: machines.length,
+        sessionsCount: sessions.length,
+        plansCount: plans.length,
+      };
     }
 
-    // Merge mode: preserve existing + upsert machines + add non-duplicate sessions
+    // Merge mode: preserve existing + upsert machines + add non-duplicate sessions/plans/planRuns
     let mergedMachines = 0;
     const machineIdRemap = new Map();
     for (const incoming of machines) {
@@ -705,11 +1251,12 @@ export class GymLogStore {
       }
     }
 
+    const remapList = (ids) => (Array.isArray(ids) ? ids.map((id) => machineIdRemap.get(id) || id) : []);
+
     const existingSessionIds = new Set(this.sessions.map((s) => s.id));
     let mergedSessions = 0;
     for (const s of sessions) {
       const remappedMachineId = machineIdRemap.get(s.machineId) || s.machineId;
-      // Fallback: match by machineName if machineId doesn't match any current machine
       const finalMachine =
         this.machines.find((m) => m.id === remappedMachineId) ||
         this.machines.find((m) => m.name.toLowerCase() === s.machineName.toLowerCase());
@@ -724,9 +1271,53 @@ export class GymLogStore {
       }
     }
 
+    let mergedPlans = 0;
+    for (const incomingPlan of plans || []) {
+      const remappedPlan = createTrainingPlan({
+        ...incomingPlan,
+        days: (incomingPlan.days || []).map((d, idx) =>
+          createTrainingDay({ ...d, machineIds: remapList(d.machineIds) }, idx)
+        ),
+      });
+      const existingIdx = this.plans.findIndex((p) => p.id === remappedPlan.id);
+      if (existingIdx >= 0) {
+        this.plans[existingIdx] = remappedPlan;
+      } else {
+        this.plans.push(remappedPlan);
+        mergedPlans++;
+      }
+    }
+    if (!this.activePlanId) {
+      this.activePlanId =
+        activePlanId && this.plans.some((p) => p.id === activePlanId)
+          ? activePlanId
+          : this.plans[0]?.id || null;
+    }
+
+    const existingRunIds = new Set(this.planRuns.map((pr) => pr.id));
+    for (const incomingRun of planRuns || []) {
+      if (existingRunIds.has(incomingRun.id)) continue;
+      const normalizedRun = createPlanRun({
+        ...incomingRun,
+        plannedMachineIds: remapList(incomingRun.plannedMachineIds),
+        completedMachineIds: remapList(incomingRun.completedMachineIds),
+        skippedMachineIds: remapList(incomingRun.skippedMachineIds),
+        extraMachineIds: remapList(incomingRun.extraMachineIds),
+      });
+      this.planRuns.push(normalizedRun);
+      existingRunIds.add(normalizedRun.id);
+    }
+
+    this.planRuns.sort(
+      (a, b) => new Date(b.completedAt).getTime() - new Date(a.completedAt).getTime()
+    );
     this.sessions.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
     this.persist();
     this.notify('restore');
-    return { machinesCount: mergedMachines, sessionsCount: mergedSessions };
+    return {
+      machinesCount: mergedMachines,
+      sessionsCount: mergedSessions,
+      plansCount: mergedPlans,
+    };
   }
 }

@@ -4,10 +4,17 @@ import {
   dualWeight,
   formatDateDE,
   formatNumber,
-  formatRestTime,
   isSameLocalDay,
 } from '../weight.js';
 import { computeMuscleHeatmapStats, evaluateAllOverloads } from '../overload.js';
+import {
+  renderActiveFreeVisitCard,
+  renderHeroGamificationStrip,
+} from './gamification.js';
+import {
+  renderActivePlanRunHomeCard,
+  renderTodayPlanCard,
+} from './plans.js';
 import { esc, icon } from '../icons.js';
 
 function getGreetingDE() {
@@ -123,6 +130,7 @@ export function renderMuscleHeatmapCard(store) {
 
 export function renderDashboardView(store) {
   const unit = store.settings.preferredUnit;
+  const gState = store.getGamificationState();
   const todaySessions = store.sessions.filter((s) => isSameLocalDay(s.date));
 
   let totalSetsToday = todaySessions.reduce((acc, s) => acc + getCompletedSets(s).length, 0);
@@ -144,30 +152,16 @@ export function renderDashboardView(store) {
     );
   }
 
-  const estimatedMinutes = totalSetsToday > 0 ? Math.max(15, totalSetsToday * 3) : 0;
-  const targetMinutes = 60;
   const targetVolume = unit === 'lbs' ? 11000 : 5000;
 
-  // Active workout banner if running
-  let activeHeroHtml = '';
-  if (store.activeSession) {
-    const completedCount = getCompletedSets(store.activeSession).length;
-    const totalCount = store.activeSession.sets.length;
-    const resting = store.isRestTimerRunning();
-    const remSec = store.getRestRemainingSeconds();
-    activeHeroHtml = `
-      <button type="button" class="active-workout-hero" data-action="resume-workout">
-        <div class="active-hero-pulse">${icon(resting ? 'timer' : 'play', 20)}</div>
-        <div class="active-hero-info">
-          <span class="kicker-lime">AKTIVES TRAINING</span>
-          <strong>${esc(store.activeSession.machineName)}</strong>
-          <span>${completedCount}/${totalCount} Sätze${
-            resting ? ` • Pause ${formatRestTime(remSec)}` : ''
-          }</span>
-        </div>
-        <span class="active-hero-arrow">${icon('chevronRight', 20)}</span>
-      </button>
-    `;
+  // Exactly ONE primary card below the hero card (A3)
+  let primaryBelowHeroHtml = '';
+  if (store.activePlanRun) {
+    primaryBelowHeroHtml = renderActivePlanRunHomeCard(store, gState);
+  } else if (store.activeFreeVisit) {
+    primaryBelowHeroHtml = renderActiveFreeVisitCard(store, gState);
+  } else {
+    primaryBelowHeroHtml = renderTodayPlanCard(store);
   }
 
   // Overload Recommendations
@@ -294,13 +288,15 @@ export function renderDashboardView(store) {
           </div>
         </div>
 
+        ${renderHeroGamificationStrip(store, gState)}
+
         <div class="rings-grid">
           ${renderActivityRing({
-            progress: estimatedMinutes / targetMinutes,
+            progress: gState.todayXP / gState.todayGoalXP,
             color: '#C3F400',
-            iconName: 'clock',
-            title: 'Zeit',
-            value: `${estimatedMinutes}m`,
+            iconName: 'bolt',
+            title: 'Heute XP',
+            value: `+${gState.todayXP}`,
           })}
           ${renderActivityRing({
             progress: totalVolumeToday / targetVolume,
@@ -319,7 +315,7 @@ export function renderDashboardView(store) {
         </div>
       </section>
 
-      ${activeHeroHtml}
+      ${primaryBelowHeroHtml}
       ${overloadHtml}
 
       <section class="dashboard-section">

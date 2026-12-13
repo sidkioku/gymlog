@@ -1,5 +1,5 @@
 /* GymLog Offline Service Worker (Classic Script for maximum iOS Safari compatibility) */
-const CACHE_NAME = 'gymlog-pwa-v3';
+const CACHE_NAME = 'gymlog-pwa-v4';
 
 const PRECACHE_ASSETS = [
   './',
@@ -12,15 +12,19 @@ const PRECACHE_ASSETS = [
   './src/audio.js',
   './src/chart.js',
   './src/csv.js',
+  './src/gamification.js',
   './src/icons.js',
   './src/models.js',
   './src/overload.js',
+  './src/plans.js',
   './src/storage.js',
   './src/store.js',
   './src/weight.js',
   './src/views/dashboard.js',
+  './src/views/gamification.js',
   './src/views/history.js',
   './src/views/machines.js',
+  './src/views/plans.js',
   './src/views/settings.js',
   './src/views/workout.js',
   './assets/apple-touch-icon.png',

@@ -1,48 +1,105 @@
 import { getCompletedSets, getMuscleMeta, hasSetupAdjustments, REST_PRESETS } from '../models.js';
+import { getRunCompletedMachineIds } from '../plans.js';
+import { formatMultiplierDE } from '../gamification.js';
+import { renderLiveXPStrip } from './gamification.js';
 import { dualWeight, formatNumber, formatRestTime } from '../weight.js';
 import { esc, icon } from '../icons.js';
 
 export function renderActiveWorkoutMiniBar(store) {
-  if (!store.activeSession || store.isWorkoutOpen) return '';
-  const session = store.activeSession;
-  const machine = store.activeMachine;
-  const unit = store.settings.preferredUnit;
-  const completed = getCompletedSets(session).length;
-  const total = session.sets.length;
-  const currentSet = Math.min(completed + 1, Math.max(1, total));
-  const targetW = machine ? machine.targetWeight : session.sets[0]?.weight || 0;
-  const wUnit = machine ? machine.weightUnit : session.weightUnit;
-  const dual = dualWeight(targetW, wUnit, unit);
+  if (store.isWorkoutOpen) return '';
 
-  const resting = store.isRestTimerRunning();
-  const rem = store.getRestRemainingSeconds();
+  // Priority 1: Minimized active exercise session
+  if (store.activeSession) {
+    const session = store.activeSession;
+    const machine = store.activeMachine;
+    const unit = store.settings.preferredUnit;
+    const completed = getCompletedSets(session).length;
+    const total = session.sets.length;
+    const currentSet = Math.min(completed + 1, Math.max(1, total));
+    const targetW = machine ? machine.targetWeight : session.sets[0]?.weight || 0;
+    const wUnit = machine ? machine.weightUnit : session.weightUnit;
+    const dual = dualWeight(targetW, wUnit, unit);
 
-  return `
-    <div class="mini-workout-bar-wrap">
-      <button type="button" class="mini-workout-bar" data-action="resume-workout">
-        <span class="mini-bar-icon ${resting ? 'is-resting' : ''}">
-          ${icon(resting ? 'timer' : 'dumbbell', 19)}
-        </span>
-        <span class="mini-bar-info">
-          <strong>${esc(session.machineName)}</strong>
-          <span class="tabular">
-            ${completed >= total ? `Alle ${total} Sätze fertig` : `Satz ${currentSet}/${total}`} • <em class="text-cyan">${esc(dual.primary)}</em>
+    const resting = store.isRestTimerRunning();
+    const rem = store.getRestRemainingSeconds();
+
+    return `
+      <div class="mini-workout-bar-wrap">
+        <button type="button" class="mini-workout-bar" data-action="resume-workout">
+          <span class="mini-bar-icon ${resting ? 'is-resting' : ''}">
+            ${icon(resting ? 'timer' : 'dumbbell', 19)}
           </span>
-        </span>
-        ${
-          resting
-            ? `<span class="mini-bar-timer tabular" data-live-rest-badge>
-                 <strong>${formatRestTime(rem)}</strong>
-                 <small>Pause</small>
-               </span>`
-            : `<span class="mini-bar-resume">
-                 <span>Öffnen</span>
-                 ${icon('chevronUp', 14)}
-               </span>`
-        }
-      </button>
-    </div>
-  `;
+          <span class="mini-bar-info">
+            <strong>${esc(session.machineName)}</strong>
+            <span class="tabular">
+              ${completed >= total ? `Alle ${total} Sätze fertig` : `Satz ${currentSet}/${total}`} • <em class="text-cyan">${esc(dual.primary)}</em>
+            </span>
+          </span>
+          ${
+            resting
+              ? `<span class="mini-bar-timer tabular" data-live-rest-badge>
+                   <strong>${formatRestTime(rem)}</strong>
+                   <small>Pause</small>
+                 </span>`
+              : `<span class="mini-bar-resume">
+                   <span>Öffnen</span>
+                   ${icon('chevronUp', 14)}
+                 </span>`
+          }
+        </button>
+      </div>
+    `;
+  }
+
+  // Priority 2: Minimized active plan run
+  if (store.activePlanRun && !store.ui.activePlanRunOpen) {
+    const run = store.activePlanRun;
+    const doneIds = getRunCompletedMachineIds(run, store.sessions);
+    const plannedDone = run.plannedMachineIds.filter((id) => doneIds.includes(id)).length;
+    return `
+      <div class="mini-workout-bar-wrap">
+        <button type="button" class="mini-workout-bar" data-action="resume-plan-run">
+          <span class="mini-bar-icon">
+            ${icon('plans', 19)}
+          </span>
+          <span class="mini-bar-info">
+            <strong>${esc(run.dayName)}</strong>
+            <span class="tabular">${plannedDone}/${run.plannedMachineIds.length} erledigt • <em class="text-lime">${esc(run.planName)}</em></span>
+          </span>
+          <span class="mini-bar-resume">
+            <span>Checkliste</span>
+            ${icon('chevronUp', 14)}
+          </span>
+        </button>
+      </div>
+    `;
+  }
+
+  // Priority 3: Active free gym visit while browsing other tabs
+  if (store.activeFreeVisit && store.ui.activeTab !== 'home') {
+    const gState = store.getGamificationState();
+    const v = gState.activeVisitSummary;
+    if (!v || v.setCount === 0) return '';
+    return `
+      <div class="mini-workout-bar-wrap">
+        <button type="button" class="mini-workout-bar" data-action="switch-tab" data-tab="home">
+          <span class="mini-bar-icon">
+            ${icon('bolt', 18)}
+          </span>
+          <span class="mini-bar-info">
+            <strong>Laufendes Training</strong>
+            <span class="tabular">${v.machineCount} ${v.machineCount === 1 ? 'Gerät' : 'Geräte'} • ${v.setCount} Sätze • <em class="text-lime">${esc(formatMultiplierDE(v.multiplier))} (+${v.totalVisitXP} XP)</em></span>
+          </span>
+          <span class="mini-bar-resume">
+            <span>Home</span>
+            ${icon('chevronRight', 14)}
+          </span>
+        </button>
+      </div>
+    `;
+  }
+
+  return '';
 }
 
 export function renderRestFloatingBar(store) {
@@ -294,8 +351,11 @@ export function renderActiveWorkoutSheet(store) {
     })
     .join('');
 
+  const gState = store.getGamificationState();
+
   return `
     <div class="workout-fullscreen-sheet" role="dialog" aria-modal="true" aria-label="Aktives Training ${esc(session.machineName)}">
+      <div id="workout-xp-pop-layer" class="xp-pop-layer" aria-hidden="true"></div>
       <header class="workout-sheet-topbar">
         <button type="button" class="topbar-pill-btn" data-action="minimize-workout">
           ${icon('chevronDown', 16)}
@@ -334,6 +394,8 @@ export function renderActiveWorkoutSheet(store) {
             Fokus-Karte ${store.settings.workoutFocusMode ? 'An' : 'Aus'}
           </button>
         </div>
+
+        ${gState.activeVisitSummary ? renderLiveXPStrip(gState.activeVisitSummary, { className: 'workout-live-xp' }) : ''}
 
         ${focusCardHtml}
 

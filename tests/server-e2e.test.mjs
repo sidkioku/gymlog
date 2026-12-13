@@ -79,15 +79,19 @@ test('All JS/MJS files pass node --check syntax validation', async () => {
     'src/audio.js',
     'src/chart.js',
     'src/csv.js',
+    'src/gamification.js',
     'src/icons.js',
     'src/models.js',
     'src/overload.js',
+    'src/plans.js',
     'src/storage.js',
     'src/store.js',
     'src/weight.js',
     'src/views/dashboard.js',
+    'src/views/gamification.js',
     'src/views/history.js',
     'src/views/machines.js',
+    'src/views/plans.js',
     'src/views/settings.js',
     'src/views/workout.js',
   ];
@@ -124,7 +128,7 @@ test('Service Worker is valid classic script for iOS Safari and registers instal
   vm.runInNewContext(swSource, sandbox, { filename: 'sw.js' });
   assert.deepEqual(registeredEvents.sort(), ['activate', 'fetch', 'install']);
   assert.ok(Array.isArray(sandbox.__GYMLOG_PRECACHE_ASSETS__));
-  assert.ok(sandbox.__GYMLOG_PRECACHE_ASSETS__.length >= 24);
+  assert.ok(sandbox.__GYMLOG_PRECACHE_ASSETS__.length >= 28);
 });
 
 test('index.html mount IDs and all view data-action handlers match src/app.js', async () => {
@@ -155,7 +159,9 @@ test('index.html mount IDs and all view data-action handlers match src/app.js', 
     'src/chart.js',
     'src/app.js',
     'src/views/dashboard.js',
+    'src/views/gamification.js',
     'src/views/machines.js',
+    'src/views/plans.js',
     'src/views/workout.js',
     'src/views/history.js',
     'src/views/settings.js',

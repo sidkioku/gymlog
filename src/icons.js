@@ -93,6 +93,26 @@ const PATHS = {
     '<circle cx="12" cy="12" r="4" stroke="currentColor" stroke-width="2" fill="none"/><path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M18.7 5.3l-1.6 1.6M6.9 17.1l-1.6 1.6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
   volume:
     '<path d="M5 9.5h3.5L13 5.5v13l-4.5-4H5v-5Zm11-.8a4.5 4.5 0 0 1 0 6.6m2.5-9.1a8 8 0 0 1 0 11.6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  calendar:
+    '<rect x="3.5" y="5" width="17" height="15.5" rx="2.5" stroke="currentColor" stroke-width="2" fill="none"/><path d="M8 3.5v3M16 3.5v3M3.5 9.5h17M8 13.5h3M13 13.5h3M8 17h3" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
+  plans:
+    '<rect x="4" y="3.5" width="16" height="17" rx="2.5" stroke="currentColor" stroke-width="2" fill="none"/><path d="M8 8.5l1.6 1.6L12.5 7.5M14.5 9h2M8 14l1.6 1.6 2.9-2.6M14.5 14.5h2" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  layers:
+    '<path d="M12 3.5L3.5 8 12 12.5 20.5 8 12 3.5ZM3.5 12.5L12 17l8.5-4.5M3.5 16.5L12 21l8.5-4.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  medal:
+    '<circle cx="12" cy="14" r="5.5" stroke="currentColor" stroke-width="2" fill="none"/><path d="M8.5 3.5L10.5 9M15.5 3.5L13.5 9M12 11.5l.8 1.6 1.7.25-1.25 1.2.3 1.7L12 15.4l-1.55.85.3-1.7-1.25-1.2 1.7-.25.8-1.6Z" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  crown:
+    '<path d="M4 18h16M4.5 15L3.5 7l4.8 3.8L12 5l3.7 5.8L20.5 7l-1 8h-15Z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  sparkles:
+    '<path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3Zm6.5 12.5l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8.8-2.2Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" fill="none"/>',
+  flag:
+    '<path d="M5.5 20.5V4m0 1h12.5l-2.5 4 2.5 4H5.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  award:
+    '<circle cx="12" cy="9.5" r="5.5" stroke="currentColor" stroke-width="2" fill="none"/><path d="M8.8 14l-1.3 6.5L12 18l4.5 2.5L15.2 14" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  lock:
+    '<rect x="5" y="10.5" width="14" height="10" rx="2.5" stroke="currentColor" stroke-width="2" fill="none"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/>',
+  skip:
+    '<path d="M5.5 6l8.5 6-8.5 6V6Zm12.5 0v12" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
 };
 
 export function icon(name, size = 20, className = '') {

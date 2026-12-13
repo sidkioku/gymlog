@@ -2,6 +2,8 @@ import { StorageEngine, shareOrDownloadFile } from './storage.js';
 import { GymLogStore } from './store.js';
 import {
   playRestFinishedChime,
+  playSetCompleteTick,
+  playWorkoutVictoryFanfare,
   triggerHaptic,
   unlockAudio,
   WakeLockController,
@@ -17,6 +19,7 @@ import {
   parseBackupJSON,
 } from './csv.js';
 import { createWorkoutSession, createWorkoutSet } from './models.js';
+import { computeCompletionSummary, formatMultiplierDE } from './gamification.js';
 import { bindProgressionCharts } from './chart.js';
 import { esc, icon } from './icons.js';
 
@@ -44,6 +47,17 @@ import {
   renderSettingsView,
   SAMPLE_CSV_TEMPLATE,
 } from './views/settings.js';
+import {
+  renderActivePlanRunView,
+  renderDayFormModal,
+  renderExtraMachinePickerModal,
+  renderPlanFormModal,
+  renderPlansView,
+} from './views/plans.js';
+import {
+  formatElapsedShort,
+  renderWorkoutCompletionModal,
+} from './views/gamification.js';
 
 const storage = new StorageEngine();
 const store = new GymLogStore(storage);
@@ -60,7 +74,7 @@ const modalDialog = document.getElementById('app-modal');
 const promptDialog = document.getElementById('app-prompt-modal');
 const toastContainer = document.getElementById('toast-container');
 
-let activeModalType = null; // 'rest' | 'machine-form' | 'session-detail' | 'manual-session' | 'restore' | 'csv'
+let activeModalType = null;
 
 // --- Toast Notifications ---
 function showToast(message, variant = 'lime') {
@@ -183,17 +197,18 @@ function renderBottomNav() {
   if (!bottomNavEl) return;
   const tabs = [
     { id: 'home', label: 'Home', icon: 'home' },
+    { id: 'plans', label: 'Pläne', icon: 'plans' },
     { id: 'machines', label: 'Geräte', icon: 'dumbbell' },
     { id: 'history', label: 'Fortschritt', icon: 'chart' },
-    { id: 'settings', label: 'Einstellungen', icon: 'settings' },
+    { id: 'settings', label: 'Einst.', icon: 'settings' },
   ];
   bottomNavEl.innerHTML = tabs
     .map((t) => {
-      const isActive = store.ui.activeTab === t.id;
+      const isActive = !store.ui.activePlanRunOpen && store.ui.activeTab === t.id;
       return `
         <button type="button" class="tab-nav-btn ${isActive ? 'is-active' : ''}"
           data-action="switch-tab" data-tab="${t.id}" aria-current="${isActive ? 'page' : 'false'}">
-          <span class="tab-icon-wrap">${icon(t.icon, 21)}</span>
+          <span class="tab-icon-wrap">${icon(t.icon, 20)}</span>
           <span class="tab-label">${t.label}</span>
         </button>
       `;
@@ -206,8 +221,13 @@ function renderMainContent() {
 
   if (store.ui.selectedMachineDetailId) {
     mainEl.innerHTML = renderMachineDetailView(store, store.ui.selectedMachineDetailId);
+  } else if (store.activePlanRun && store.ui.activePlanRunOpen) {
+    mainEl.innerHTML = renderActivePlanRunView(store);
   } else {
     switch (store.ui.activeTab) {
+      case 'plans':
+        mainEl.innerHTML = renderPlansView(store);
+        break;
       case 'machines':
         mainEl.innerHTML = renderMachinesListView(store);
         break;
@@ -307,6 +327,13 @@ function bindDynamicInputs() {
       renderMainContent();
     });
   }
+
+  const planRunNotes = document.getElementById('plan-run-notes');
+  if (planRunNotes) {
+    planRunNotes.addEventListener('input', (e) => {
+      store.updateActivePlanRunNotes(e.target.value);
+    });
+  }
 }
 
 function bindWorkoutInputs() {
@@ -320,7 +347,17 @@ function bindWorkoutInputs() {
   });
 }
 
-// --- Wall-Clock Rest Timer Ticker ---
+// --- Wall-Clock Rest Timer & Visit Elapsed Ticker ---
+function updateVisitElapsedDOM() {
+  const now = Date.now();
+  document.querySelectorAll('[data-visit-elapsed]').forEach((el) => {
+    const started = el.getAttribute('data-visit-started');
+    if (started) {
+      el.textContent = formatElapsedShort(started, now);
+    }
+  });
+}
+
 function updateLiveTimerDOM() {
   if (!store.restEndTime) return;
   const now = Date.now();
@@ -366,15 +403,25 @@ function updateLiveTimerDOM() {
   }
 }
 
+let tickCounter = 0;
 setInterval(() => {
   if (store.restEndTime) {
     updateLiveTimerDOM();
   }
+  tickCounter += 1;
+  if (tickCounter % 2 === 0 && (store.activePlanRun || store.activeFreeVisit)) {
+    updateVisitElapsedDOM();
+  }
+  if (tickCounter % 60 === 0 && store.activeFreeVisit) {
+    store.reconcileActiveFreeVisit();
+  }
 }, 500);
 
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && store.restEndTime) {
-    updateLiveTimerDOM();
+  if (document.visibilityState === 'visible') {
+    if (store.restEndTime) updateLiveTimerDOM();
+    if (store.activeFreeVisit) store.reconcileActiveFreeVisit();
+    updateVisitElapsedDOM();
   }
 });
 
@@ -386,6 +433,9 @@ async function triggerFullJSONBackup() {
     machines: store.machines,
     sessions: store.sessions,
     settings: store.settings,
+    plans: store.plans,
+    planRuns: store.planRuns,
+    activePlanId: store.activePlanId,
   });
 
   const res = await shareOrDownloadFile({
@@ -667,6 +717,137 @@ function bindCSVModalEvents() {
   });
 }
 
+function bindPlanFormEvents() {
+  const form = modalDialog.querySelector('#plan-form');
+  if (!form) return;
+
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const fd = new FormData(form);
+    const planId = form.getAttribute('data-plan-id') || '';
+    const name = String(fd.get('name') || '').trim();
+    const description = String(fd.get('description') || '').trim();
+    const setAsActive = fd.get('setAsActive') === 'on';
+    if (!name) return;
+
+    if (planId) {
+      store.updatePlan(planId, { name, description });
+      if (setAsActive) store.setActivePlan(planId);
+      showToast(`„${name}“ gespeichert`, 'lime');
+    } else {
+      const created = store.addPlan({ name, description });
+      if (setAsActive) store.setActivePlan(created.id);
+      showToast(`„${created.name}“ angelegt`, 'lime');
+    }
+    triggerHaptic('success');
+    closeSheetModal();
+    renderAll();
+  });
+}
+
+function bindDayFormEvents() {
+  const form = modalDialog.querySelector('#day-form');
+  if (!form) return;
+  const planId = form.getAttribute('data-plan-id') || '';
+  const dayId = form.getAttribute('data-day-id') || '';
+  const hiddenOrdered = form.querySelector('input[name="orderedMachineIds"]');
+  let orderedIds = (hiddenOrdered?.value || '').split(',').filter(Boolean);
+
+  const syncOrderBadges = () => {
+    if (hiddenOrdered) hiddenOrdered.value = orderedIds.join(',');
+    form.querySelectorAll('.day-machine-pick-row').forEach((row) => {
+      const mId = row.getAttribute('data-pick-machine-id');
+      const pos = orderedIds.indexOf(mId);
+      row.classList.toggle('is-picked', pos >= 0);
+      const badge = row.querySelector('[data-order-badge]');
+      if (badge) badge.textContent = pos >= 0 ? String(pos + 1) : '';
+    });
+  };
+
+  form.querySelectorAll('input[name="machineIds"]').forEach((cb) => {
+    cb.addEventListener('change', () => {
+      const mId = cb.value;
+      if (cb.checked) {
+        if (!orderedIds.includes(mId)) orderedIds.push(mId);
+      } else {
+        orderedIds = orderedIds.filter((id) => id !== mId);
+      }
+      syncOrderBadges();
+    });
+  });
+
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const fd = new FormData(form);
+    const name = String(fd.get('name') || '').trim();
+    if (!name || !planId) return;
+
+    store.savePlanDay(planId, {
+      id: dayId || undefined,
+      name,
+      color: String(fd.get('color') || '#C3F400'),
+      notes: String(fd.get('notes') || '').trim(),
+      machineIds: orderedIds,
+    });
+    triggerHaptic('success');
+    closeSheetModal();
+    showToast(`„${name}“ gespeichert`, 'lime');
+    renderAll();
+  });
+}
+
+function spawnWorkoutXPPop(deltaXP) {
+  if (typeof window === 'undefined' || deltaXP <= 0) return;
+  requestAnimationFrame(() => {
+    const layer = document.getElementById('workout-xp-pop-layer');
+    if (!layer) return;
+    const chip = document.createElement('span');
+    chip.className = 'xp-pop-chip tabular';
+    chip.textContent = `+${deltaXP} XP`;
+    layer.appendChild(chip);
+    setTimeout(() => chip.remove(), 950);
+  });
+}
+
+function openVictoryCompletionModal(summary) {
+  openSheetModal(renderWorkoutCompletionModal(store, summary), 'victory');
+  playWorkoutVictoryFanfare(summary.leveledUp, store.settings.soundEnabled);
+
+  const reduced =
+    typeof window !== 'undefined' &&
+    window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+  if (reduced) return;
+
+  const counterEl = modalDialog.querySelector('[data-countup-target]');
+  if (counterEl) {
+    const target = Math.max(0, parseInt(counterEl.getAttribute('data-countup-target') || '0', 10));
+    const startTs = performance.now();
+    const dur = 680;
+    const step = (now) => {
+      const t = Math.min(1, (now - startTs) / dur);
+      const eased = 1 - Math.pow(1 - t, 3);
+      counterEl.textContent = String(Math.round(target * eased));
+      if (t < 1 && modalDialog.open) requestAnimationFrame(step);
+    };
+    counterEl.textContent = '0';
+    requestAnimationFrame(step);
+  }
+
+  const barEl = modalDialog.querySelector('[data-level-bar-to]');
+  if (barEl) {
+    const from = parseFloat(barEl.getAttribute('data-level-bar-from') || '0');
+    const to = parseFloat(barEl.getAttribute('data-level-bar-to') || '0');
+    barEl.style.transition = 'none';
+    barEl.style.width = `${from}%`;
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        barEl.style.transition = 'width 720ms cubic-bezier(0.22, 1, 0.36, 1)';
+        barEl.style.width = `${to}%`;
+      });
+    });
+  }
+}
+
 // --- Action Dispatcher (Delegated Click Handling) ---
 function handleAction(action, btn, event) {
   unlockAudio();
@@ -676,6 +857,7 @@ function handleAction(action, btn, event) {
       const tab = btn.getAttribute('data-tab') || 'home';
       store.ui.activeTab = tab;
       store.ui.selectedMachineDetailId = null;
+      store.ui.activePlanRunOpen = false;
       triggerHaptic('light');
       window.scrollTo({ top: 0, behavior: 'instant' });
       renderAll();
@@ -951,8 +1133,27 @@ function handleAction(action, btn, event) {
 
     case 'toggle-set-complete': {
       const idx = parseInt(btn.getAttribute('data-index'), 10);
+      const beforeG = store.getGamificationState();
+      const prevXP = beforeG.totalXP;
+      const prevMult = beforeG.activeVisitSummary?.multiplier || 1.0;
+
       const nowDone = store.toggleSetCompleted(idx);
-      triggerHaptic(nowDone ? 'success' : 'light');
+      if (nowDone) {
+        playSetCompleteTick(store.settings.soundEnabled);
+        const afterG = store.getGamificationState();
+        const deltaXP = Math.max(10, afterG.totalXP - prevXP);
+        spawnWorkoutXPPop(deltaXP);
+        const nextMult = afterG.activeVisitSummary?.multiplier || 1.0;
+        const nextTier = afterG.activeVisitSummary?.tier;
+        if (nextMult > prevMult && nextTier) {
+          showToast(
+            `Multiplikator ${formatMultiplierDE(nextMult)} – ${nextTier.label}!`,
+            'lime'
+          );
+        }
+      } else {
+        triggerHaptic('light');
+      }
       break;
     }
 
@@ -1031,15 +1232,20 @@ function handleAction(action, btn, event) {
       const saved = store.finishActiveWorkout();
       if (saved) {
         triggerHaptic('success');
+        if (store.activePlanRun) {
+          store.ui.selectedMachineDetailId = null;
+          store.ui.activePlanRunOpen = true;
+          renderAll();
+        }
         const machine = store.machines.find((m) => m.id === saved.machineId);
         const overload = machine ? evaluateOverload(machine, store.sessions) : null;
         if (overload && overload.isReadyForIncrease) {
           showToast(
-            `Stark! Gespeichert & bereit für +${formatNumber(overload.increment)} ${overload.weightUnit} beim nächsten Mal! 🏆`,
+            `Gespeichert! Bereit für +${formatNumber(overload.increment)} ${overload.weightUnit}`,
             'lime'
           );
         } else {
-          showToast(`Training für „${saved.machineName}“ im Verlauf gespeichert!`, 'lime');
+          showToast(`„${saved.machineName}“ gespeichert`, 'lime');
         }
       }
       break;
@@ -1214,6 +1420,296 @@ function handleAction(action, btn, event) {
       break;
     }
 
+    // --- Training Plans & Checklist Actions ---
+    case 'open-create-plan': {
+      openSheetModal(renderPlanFormModal(store, null), 'plan-form');
+      bindPlanFormEvents();
+      break;
+    }
+
+    case 'create-template-plan': {
+      const tplId = btn.getAttribute('data-template-id');
+      const created = store.createPlanFromTemplate(tplId);
+      if (created) {
+        store.setActivePlan(created.id);
+        triggerHaptic('success');
+        showToast(`„${created.name}“ erstellt & aktiviert`, 'lime');
+      }
+      break;
+    }
+
+    case 'select-plan': {
+      const pid = btn.getAttribute('data-plan-id');
+      if (pid) {
+        store.ui.selectedPlanId = pid;
+        triggerHaptic('light');
+        renderMainContent();
+      }
+      break;
+    }
+
+    case 'activate-plan': {
+      const pid = btn.getAttribute('data-plan-id');
+      if (pid) {
+        store.setActivePlan(pid);
+        triggerHaptic('medium');
+        showToast('Aktiver Plan gesetzt', 'lime');
+      }
+      break;
+    }
+
+    case 'open-edit-plan': {
+      const pid = btn.getAttribute('data-plan-id');
+      const plan = store.plans.find((p) => p.id === pid);
+      if (plan) {
+        openSheetModal(renderPlanFormModal(store, plan), 'plan-form');
+        bindPlanFormEvents();
+      }
+      break;
+    }
+
+    case 'delete-plan': {
+      const pid = btn.getAttribute('data-plan-id');
+      const plan = store.plans.find((p) => p.id === pid);
+      if (!plan) return;
+      openConfirmDialog({
+        title: 'Plan löschen?',
+        message: `Möchtest du „${plan.name}“ löschen? Dein Trainingsverlauf bleibt vollständig erhalten.`,
+        confirmLabel: 'Plan löschen',
+        danger: true,
+        onConfirm: () => {
+          store.deletePlan(pid);
+          showToast(`„${plan.name}“ gelöscht`, 'cyan');
+        },
+      });
+      break;
+    }
+
+    case 'open-add-day': {
+      const pid = btn.getAttribute('data-plan-id');
+      const plan = store.plans.find((p) => p.id === pid);
+      if (plan) {
+        openSheetModal(renderDayFormModal(store, plan, null), 'day-form');
+        bindDayFormEvents();
+      }
+      break;
+    }
+
+    case 'open-edit-day': {
+      const pid = btn.getAttribute('data-plan-id');
+      const did = btn.getAttribute('data-day-id');
+      const plan = store.plans.find((p) => p.id === pid);
+      const day = plan?.days.find((d) => d.id === did);
+      if (plan && day) {
+        openSheetModal(renderDayFormModal(store, plan, day), 'day-form');
+        bindDayFormEvents();
+      }
+      break;
+    }
+
+    case 'delete-day': {
+      const pid = btn.getAttribute('data-plan-id');
+      const did = btn.getAttribute('data-day-id');
+      const plan = store.plans.find((p) => p.id === pid);
+      const day = plan?.days.find((d) => d.id === did);
+      if (!plan || !day) return;
+      openConfirmDialog({
+        title: 'Trainingstag löschen?',
+        message: `„${day.name}“ aus „${plan.name}“ entfernen?`,
+        confirmLabel: 'Löschen',
+        danger: true,
+        onConfirm: () => {
+          store.deletePlanDay(pid, did);
+          showToast(`„${day.name}“ entfernt`, 'cyan');
+        },
+      });
+      break;
+    }
+
+    case 'move-day-up': {
+      const pid = btn.getAttribute('data-plan-id');
+      const did = btn.getAttribute('data-day-id');
+      store.movePlanDay(pid, did, -1);
+      triggerHaptic('light');
+      break;
+    }
+
+    case 'move-day-down': {
+      const pid = btn.getAttribute('data-plan-id');
+      const did = btn.getAttribute('data-day-id');
+      store.movePlanDay(pid, did, 1);
+      triggerHaptic('light');
+      break;
+    }
+
+    case 'start-plan-day': {
+      const pid = btn.getAttribute('data-plan-id');
+      const did = btn.getAttribute('data-day-id');
+      if (!pid || !did) return;
+
+      if (
+        store.activePlanRun &&
+        store.activePlanRun.planId === pid &&
+        store.activePlanRun.dayId === did
+      ) {
+        store.openActivePlanRun();
+        history.pushState({ view: 'plan-run' }, '');
+        window.scrollTo({ top: 0, behavior: 'instant' });
+        return;
+      }
+
+      if (store.activePlanRun) {
+        const plan = store.plans.find((p) => p.id === pid);
+        const day = plan?.days.find((d) => d.id === did);
+        openConfirmDialog({
+          title: 'Trainingstag wechseln?',
+          message: `Aktuell ist noch „${store.activePlanRun.dayName}“ offen. Möchtest du stattdessen „${day?.name || 'Neuer Tag'}“ starten?`,
+          confirmLabel: 'Wechseln',
+          danger: false,
+          onConfirm: () => {
+            store.startPlanDay(pid, did);
+            history.pushState({ view: 'plan-run' }, '');
+            triggerHaptic('medium');
+            window.scrollTo({ top: 0, behavior: 'instant' });
+          },
+        });
+        return;
+      }
+
+      store.startPlanDay(pid, did);
+      history.pushState({ view: 'plan-run' }, '');
+      triggerHaptic('medium');
+      window.scrollTo({ top: 0, behavior: 'instant' });
+      break;
+    }
+
+    case 'resume-plan-run': {
+      store.openActivePlanRun();
+      history.pushState({ view: 'plan-run' }, '');
+      triggerHaptic('light');
+      window.scrollTo({ top: 0, behavior: 'instant' });
+      break;
+    }
+
+    case 'minimize-plan-run': {
+      store.minimizeActivePlanRun();
+      triggerHaptic('light');
+      break;
+    }
+
+    case 'cancel-plan-run': {
+      if (!store.activePlanRun) return;
+      openConfirmDialog({
+        title: 'Trainingstag verwerfen?',
+        message: 'Bereits abgeschlossene Übungen bleiben im Verlauf. Die Plan-Rotation rückt nicht weiter.',
+        confirmLabel: 'Verwerfen',
+        danger: true,
+        onConfirm: () => {
+          store.cancelActivePlanRun();
+          showToast('Trainingstag verworfen', 'cyan');
+        },
+      });
+      break;
+    }
+
+    case 'skip-run-machine': {
+      const mid = btn.getAttribute('data-machine-id');
+      store.skipMachineInActiveRun(mid);
+      triggerHaptic('light');
+      break;
+    }
+
+    case 'unskip-run-machine': {
+      const mid = btn.getAttribute('data-machine-id');
+      store.unskipMachineInActiveRun(mid);
+      triggerHaptic('light');
+      break;
+    }
+
+    case 'open-add-extra-machine': {
+      openSheetModal(renderExtraMachinePickerModal(store), 'extra-picker');
+      break;
+    }
+
+    case 'pick-extra-machine': {
+      const mid = btn.getAttribute('data-machine-id');
+      if (mid) {
+        store.addExtraMachineToActiveRun(mid);
+        closeSheetModal();
+        triggerHaptic('medium');
+        showToast('Übung für heute ergänzt', 'lime');
+      }
+      break;
+    }
+
+    case 'finish-plan-run': {
+      const notesInput = document.getElementById('plan-run-notes');
+      const notesVal = notesInput ? notesInput.value : null;
+      const res = store.finishActivePlanRun(notesVal);
+      if (!res) {
+        showToast('Schließe mindestens 1 Übung ab.', 'cyan');
+        return;
+      }
+      const summary = computeCompletionSummary(store.sessions, store.planRuns, {
+        planRun: res.planRun,
+        weeklyGoal: store.settings.weeklyGoal,
+      });
+      openVictoryCompletionModal(summary);
+      break;
+    }
+
+    case 'toggle-plan-run-detail': {
+      const rid = btn.getAttribute('data-run-id');
+      if (rid) {
+        if (store.ui.expandedPlanRunIds.has(rid)) {
+          store.ui.expandedPlanRunIds.delete(rid);
+        } else {
+          store.ui.expandedPlanRunIds.add(rid);
+        }
+        triggerHaptic('light');
+        renderMainContent();
+      }
+      break;
+    }
+
+    // --- Gamification & Streak Actions ---
+    case 'jump-gamification': {
+      store.ui.activeTab = 'history';
+      store.ui.selectedMachineDetailId = null;
+      store.ui.activePlanRunOpen = false;
+      triggerHaptic('light');
+      renderAll();
+      requestAnimationFrame(() => {
+        document.getElementById('gamification-progress-section')?.scrollIntoView({
+          behavior: 'smooth',
+          block: 'start',
+        });
+      });
+      break;
+    }
+
+    case 'finish-gym-visit': {
+      const res = store.finishActiveFreeVisit();
+      if (!res || !res.sessions.length) {
+        showToast('Training beendet', 'cyan');
+        return;
+      }
+      const summary = computeCompletionSummary(store.sessions, store.planRuns, {
+        freeVisit: res.visit,
+        weeklyGoal: store.settings.weeklyGoal,
+      });
+      openVictoryCompletionModal(summary);
+      break;
+    }
+
+    case 'set-weekly-goal': {
+      const goal = parseInt(btn.getAttribute('data-goal') || '3', 10);
+      store.setWeeklyGoal(goal);
+      triggerHaptic('light');
+      showToast(`Wochenziel: ${store.settings.weeklyGoal}× pro Woche`, 'lime');
+      break;
+    }
+
     case 'close-dialog': {
       closeSheetModal();
       break;
@@ -1301,6 +1797,10 @@ document.addEventListener('pointerdown', (e) => {
 window.addEventListener('popstate', () => {
   if (store.isWorkoutOpen) {
     store.minimizeWorkout();
+    return;
+  }
+  if (store.ui.activePlanRunOpen) {
+    store.minimizeActivePlanRun();
     return;
   }
   if (store.ui.selectedMachineDetailId) {

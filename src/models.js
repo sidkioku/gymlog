@@ -138,10 +138,18 @@ export function createWorkoutSession(raw = {}) {
     pinPositionUsed: String(raw.pinPositionUsed ?? '').trim(),
     attachmentUsed: String(raw.attachmentUsed ?? '').trim(),
     notes: String(raw.notes ?? '').trim(),
+    startedAt: raw.startedAt ? normalizeDateISO(raw.startedAt) : null,
+    visitId: raw.visitId ? String(raw.visitId) : null,
+    planRunId: raw.planRunId ? String(raw.planRunId) : null,
+    planId: raw.planId ? String(raw.planId) : null,
+    planDayId: raw.planDayId ? String(raw.planDayId) : null,
+    planDayName: raw.planDayName ? String(raw.planDayName) : null,
   };
 }
 
-export function prepareSessionForMachine(machine) {
+export function prepareSessionForMachine(machine, context = {}) {
+  const nowIso = new Date().toISOString();
+  const ctx = context || {};
   const count = Math.max(1, machine.targetSets || 3);
   const sets = [];
   for (let i = 1; i <= count; i++) {
@@ -158,7 +166,7 @@ export function prepareSessionForMachine(machine) {
     machineId: machine.id,
     machineName: machine.name,
     muscleGroup: machine.muscleGroup,
-    date: new Date().toISOString(),
+    date: nowIso,
     sets,
     weightUnit: machine.weightUnit,
     seatHeightUsed: machine.seatHeight,
@@ -166,6 +174,12 @@ export function prepareSessionForMachine(machine) {
     pinPositionUsed: machine.pinPosition,
     attachmentUsed: machine.attachment,
     notes: '',
+    startedAt: nowIso,
+    visitId: ctx.visitId || null,
+    planRunId: ctx.planRunId || null,
+    planId: ctx.planId || null,
+    planDayId: ctx.planDayId || null,
+    planDayName: ctx.planDayName || null,
   });
 }
 

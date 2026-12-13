@@ -73,6 +73,27 @@ export function renderSettingsView(store) {
 
         <hr class="glass-divider" />
 
+        <div class="setting-item-block">
+          <div class="setting-label-row">
+            <strong>Wochenziel (Streak)</strong>
+            <span class="muted-sm tabular">${store.settings.weeklyGoal}× / Woche</span>
+          </div>
+          <div class="weekly-goal-row tabular" role="group" aria-label="Wochenziel Trainingstage">
+            ${[1, 2, 3, 4, 5, 6, 7]
+              .map(
+                (n) => `
+              <button type="button" class="goal-day-btn ${store.settings.weeklyGoal === n ? 'is-active' : ''}"
+                data-action="set-weekly-goal" data-goal="${n}">
+                ${n}
+              </button>`
+              )
+              .join('')}
+          </div>
+          <span class="muted-sm">Mo–So • +100 XP je Ziel-Woche • 1 Joker je 4 Wochen</span>
+        </div>
+
+        <hr class="glass-divider" />
+
         <div class="setting-toggle-row">
           <div>
             <strong>Signalton</strong>

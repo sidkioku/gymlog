@@ -4,6 +4,7 @@ import {
   createWorkoutSet,
   MACHINE_TYPES,
 } from './models.js';
+import { createTrainingPlan, createPlanRun } from './plans.js';
 import { parseDecimalInput } from './weight.js';
 
 export const SAMPLE_CSV_TEMPLATE = `Gerätename,Muskelgruppe,Gerätetyp,Zielgewicht,Einheit,Zielsätze,Ziel-Wdh,Sitzhöhe,Rückenlehne,Pin-Position,Aufsatz,Notizen
@@ -339,15 +340,25 @@ export function importWorkoutsFromCSV(text, existingMachines = []) {
   return Array.from(grouped.values()).map((s) => createWorkoutSession(s));
 }
 
-export function createFullBackupPayload({ machines, sessions, settings }) {
+export function createFullBackupPayload({
+  machines,
+  sessions,
+  settings,
+  plans = [],
+  planRuns = [],
+  activePlanId = null,
+}) {
   return JSON.stringify(
     {
       app: 'GymLog WebApp',
-      version: 2,
+      version: 3,
       exportedAt: new Date().toISOString(),
       settings: settings || {},
       machines: machines || [],
       sessions: sessions || [],
+      plans: plans || [],
+      activePlanId: activePlanId || null,
+      planRuns: planRuns || [],
     },
     null,
     2
@@ -357,7 +368,7 @@ export function createFullBackupPayload({ machines, sessions, settings }) {
 /**
  * Parses a JSON backup file.
  * Supports:
- * 1) Full GymLog WebApp Backup object { version, machines, sessions, settings }
+ * 1) Full GymLog WebApp Backup object { version, machines, sessions, settings, plans?, planRuns?, activePlanId? }
  * 2) Legacy iOS gymlog_machines_de.json array of ExerciseMachine
  * 3) Legacy iOS gymlog_sessions_de.json array of WorkoutSession
  */
@@ -365,13 +376,27 @@ export function parseBackupJSON(jsonText) {
   const raw = JSON.parse(String(jsonText || '').trim());
 
   if (Array.isArray(raw)) {
-    if (!raw.length) return { machines: [], sessions: [], settings: null, isPartialMachinesOnly: false, isPartialSessionsOnly: false };
+    if (!raw.length) {
+      return {
+        machines: [],
+        sessions: [],
+        settings: null,
+        plans: [],
+        planRuns: [],
+        activePlanId: null,
+        isPartialMachinesOnly: false,
+        isPartialSessionsOnly: false,
+      };
+    }
     const sample = raw[0];
     if ('sets' in sample || 'machineName' in sample) {
       return {
         machines: [],
         sessions: raw.map((s) => createWorkoutSession(s)),
         settings: null,
+        plans: [],
+        planRuns: [],
+        activePlanId: null,
         isPartialSessionsOnly: true,
       };
     }
@@ -379,6 +404,9 @@ export function parseBackupJSON(jsonText) {
       machines: raw.map((m) => createMachine(m)),
       sessions: [],
       settings: null,
+      plans: [],
+      planRuns: [],
+      activePlanId: null,
       isPartialMachinesOnly: true,
     };
   }
@@ -389,7 +417,10 @@ export function parseBackupJSON(jsonText) {
       ? raw.sessions.map((s) => createWorkoutSession(s))
       : [];
     const settings = raw.settings && typeof raw.settings === 'object' ? raw.settings : null;
-    return { machines, sessions, settings };
+    const plans = Array.isArray(raw.plans) ? raw.plans.map((p) => createTrainingPlan(p)) : [];
+    const planRuns = Array.isArray(raw.planRuns) ? raw.planRuns.map((pr) => createPlanRun(pr)) : [];
+    const activePlanId = raw.activePlanId ? String(raw.activePlanId) : null;
+    return { machines, sessions, settings, plans, planRuns, activePlanId };
   }
 
   throw new Error('Ungültiges Backup-Format');

@@ -13,12 +13,54 @@ import {
   formatNumber,
 } from '../weight.js';
 import { renderMuscleHeatmapCard } from './dashboard.js';
+import { renderGamificationProgressSection } from './gamification.js';
+import { renderPlanRunHistoryCard } from './plans.js';
 import { renderProgressionChartCard } from '../chart.js';
 import { esc, icon } from '../icons.js';
+
+function renderSingleSessionCard(session, unit) {
+  const meta = getMuscleMeta(session.muscleGroup);
+  const completed = getCompletedSets(session);
+  const maxW = getSessionMaxWeight(session);
+  const vol = getSessionTotalVolume(session);
+  const dualMax = dualWeight(maxW, session.weightUnit, unit);
+  const setPills = completed
+    .slice(0, 6)
+    .map(
+      (s) =>
+        `<span class="mini-set-badge tabular">${formatNumber(s.weight)}×${s.reps}</span>`
+    )
+    .join('');
+
+  return `
+    <button type="button" class="session-history-card" data-action="open-session-detail" data-session-id="${esc(session.id)}">
+      <div class="session-card-head">
+        <div class="session-head-left">
+          <span class="muscle-dot" style="background:${meta.color}"></span>
+          <strong>${esc(session.machineName)}</strong>
+          ${session.planDayName ? `<span class="chip-sm">${esc(session.planDayName)}</span>` : ''}
+        </div>
+        <span class="session-max-badge tabular">${esc(dualMax.primary)}</span>
+      </div>
+
+      <div class="session-card-meta tabular">
+        <span>${esc(formatDateDE(session.date))}</span>
+        <span>•</span>
+        <span class="text-lime">${completed.length} Sätze</span>
+        <span>•</span>
+        <span>Vol: ${Math.round(convertWeight(vol, session.weightUnit, unit))} ${esc(unit)}</span>
+      </div>
+
+      <div class="history-mini-sets">${setPills}</div>
+      ${session.notes ? `<p class="history-mini-note">„${esc(session.notes)}“</p>` : ''}
+    </button>
+  `;
+}
 
 export function renderHistoryView(store) {
   const unit = store.settings.preferredUnit;
   const allSessions = store.sessions;
+  const gState = store.getGamificationState();
 
   const lifetimeVolume = allSessions.reduce((total, session) => {
     const vol = getCompletedSets(session).reduce(
@@ -41,6 +83,9 @@ export function renderHistoryView(store) {
       if (w > maxWeightLogged) maxWeightLogged = w;
     }
   }
+
+  const hasActiveFilter =
+    store.ui.historyMuscleFilter !== 'Alle' || Boolean(store.ui.historyMachineFilter);
 
   let filtered = allSessions;
   if (store.ui.historyMuscleFilter !== 'Alle') {
@@ -77,47 +122,9 @@ export function renderHistoryView(store) {
     ? store.machines.find((m) => m.id === store.ui.historyMachineFilter)
     : null;
 
-  const sessionCards = filtered.length
-    ? filtered
-        .map((session) => {
-          const meta = getMuscleMeta(session.muscleGroup);
-          const completed = getCompletedSets(session);
-          const maxW = getSessionMaxWeight(session);
-          const vol = getSessionTotalVolume(session);
-          const dualMax = dualWeight(maxW, session.weightUnit, unit);
-          const setPills = completed
-            .slice(0, 6)
-            .map(
-              (s) =>
-                `<span class="mini-set-badge tabular">${formatNumber(s.weight)}×${s.reps}</span>`
-            )
-            .join('');
-
-          return `
-            <button type="button" class="session-history-card" data-action="open-session-detail" data-session-id="${esc(session.id)}">
-              <div class="session-card-head">
-                <div class="session-head-left">
-                  <span class="muscle-dot" style="background:${meta.color}"></span>
-                  <strong>${esc(session.machineName)}</strong>
-                </div>
-                <span class="session-max-badge tabular">${esc(dualMax.primary)}</span>
-              </div>
-
-              <div class="session-card-meta tabular">
-                <span>${esc(formatDateDE(session.date))}</span>
-                <span>•</span>
-                <span class="text-lime">${completed.length} Sätze</span>
-                <span>•</span>
-                <span>Vol: ${Math.round(convertWeight(vol, session.weightUnit, unit))} ${esc(unit)}</span>
-              </div>
-
-              <div class="history-mini-sets">${setPills}</div>
-              ${session.notes ? `<p class="history-mini-note">„${esc(session.notes)}“</p>` : ''}
-            </button>
-          `;
-        })
-        .join('')
-    : `
+  let historyFeedHtml = '';
+  if (!filtered.length) {
+    historyFeedHtml = `
       <div class="glass-card empty-state-card">
         <div class="empty-icon-circle">${icon('chart', 30)}</div>
         <h3>Noch keine Einheiten</h3>
@@ -128,6 +135,35 @@ export function renderHistoryView(store) {
         }
       </div>
     `;
+  } else if (!hasActiveFilter && store.planRuns.length > 0) {
+    // Interleave grouped PlanRun cards with free individual sessions chronologically
+    const groupedSessionIds = new Set();
+    store.planRuns.forEach((pr) => {
+      (pr.sessionIds || []).forEach((id) => groupedSessionIds.add(id));
+      allSessions.forEach((s) => {
+        if (s.planRunId === pr.id) groupedSessionIds.add(s.id);
+      });
+    });
+
+    const entries = [
+      ...store.planRuns.map((pr) => ({
+        kind: 'planRun',
+        ts: new Date(pr.completedAt).getTime() || 0,
+        html: renderPlanRunHistoryCard(store, pr, gState),
+      })),
+      ...filtered
+        .filter((s) => !groupedSessionIds.has(s.id))
+        .map((s) => ({
+          kind: 'session',
+          ts: new Date(s.date).getTime() || 0,
+          html: renderSingleSessionCard(s, unit),
+        })),
+    ].sort((a, b) => b.ts - a.ts);
+
+    historyFeedHtml = entries.map((e) => e.html).join('');
+  } else {
+    historyFeedHtml = filtered.map((s) => renderSingleSessionCard(s, unit)).join('');
+  }
 
   return `
     <div class="view-container">
@@ -160,6 +196,8 @@ export function renderHistoryView(store) {
         </div>
       </section>
 
+      ${renderGamificationProgressSection(store, gState)}
+
       ${renderMuscleHeatmapCard(store)}
 
       <!-- Filter Sektion -->
@@ -186,10 +224,10 @@ export function renderHistoryView(store) {
 
       <section class="dashboard-section">
         <div class="section-header-inline">
-          <h2 class="section-title">Absolvierte Einheiten (${filtered.length})</h2>
+          <h2 class="section-title">Verlauf (${filtered.length})</h2>
         </div>
         <div class="card-stack">
-          ${sessionCards}
+          ${historyFeedHtml}
         </div>
       </section>
     </div>
